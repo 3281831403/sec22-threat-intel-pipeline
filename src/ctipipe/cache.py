@@ -3,14 +3,16 @@
 Contract
 --------
 ``Cache(index, capacity=64)``
-    Store in front of the index it is bound to.
+    Store in front of the index it is bound to.  Capacity is clamped to at
+    least one, and the store never holds more than ``capacity`` entries:
+    the oldest resident is evicted first.
 
 ``lookup(family, value, meter=None) -> {"n": int, "f": int} | None``
     Cached counters, or ``None`` when the entry is absent.  One ``query_ops``
     unit per call plus ``cache_hits`` / ``cache_misses``.
 
 ``store(family, value, stat, meter=None) -> None``
-    Puts ``stat`` under ``(family, value)``.
+    Puts a copy of ``stat`` under ``(family, value)``.
 
 ``entries() -> [(family, value, n, f), ...]``
     Current residents in read order.
@@ -36,26 +38,29 @@ class Cache:
 
     def lookup(self, family, value, meter=None):
         bump(meter, "query_ops")
-        slot = self._items.get(value)
-        if slot is None:
+        stat = self._items.get((family, value))
+        if stat is None:
             bump(meter, "cache_misses")
             return None
         bump(meter, "cache_hits")
-        return slot["stat"]
+        return stat
 
     def store(self, family, value, stat, meter=None):
-        self._items[value] = {"family": family, "stat": stat}
+        key = (family, value)
+        if key not in self._items:
+            while len(self._items) >= self._capacity:
+                self._items.pop(next(iter(self._items)))
+        self._items[key] = {"n": int(stat["n"]), "f": int(stat["f"])}
 
     def peek(self, family, value):
-        slot = self._items.get(value)
-        return None if slot is None else slot["stat"]
+        return self._items.get((family, value))
 
     def clear(self):
         self._items.clear()
 
     def entries(self):
-        return [(slot["family"], value, slot["stat"]["n"], slot["stat"]["f"])
-                for value, slot in self._items.items()]
+        return [(family, value, stat["n"], stat["f"])
+                for (family, value), stat in self._items.items()]
 
     def dump(self, meter=None):
         payload = [list(row) for row in self.entries()]

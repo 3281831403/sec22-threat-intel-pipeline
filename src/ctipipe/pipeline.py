@@ -6,30 +6,33 @@ Contract
     Empty model.
 
 ``Pipeline.ingest(rows) -> {"accepted": int, "rejected": int}``
-    Normalises a batch and folds the observations into the index.
+    Normalises a batch once and folds the accepted observations into the
+    index.  Rejected rows leave no trace in the model.  Whenever the ledger
+    grows, the read-through cache is flushed so stale counters can no
+    longer be fetched.
 
 ``Pipeline.query(rows) -> [hit, ...]``
     One decision per query row.
 
 ``Pipeline.snapshot() -> bytes``
-    One byte string for the whole model state.
+    One byte string for the whole model state; independent of arrival order.
 
 ``Pipeline.metrics() -> dict``
     Counter mapping.
 
 ``Pipeline.report(truth=None) -> dict``
-    :func:`report.build` over the last decisions.
+    :func:`report.build` over the last decisions, plus the snapshot size
+    under ``"bytes"``.
 """
 
 from __future__ import annotations
-
-import json
 
 from . import cache as cache_module
 from . import index as index_module
 from . import ingest
 from . import query as query_module
 from . import report as report_module
+from .ingest import bump
 
 HEADER = b"CTP1"
 
@@ -53,36 +56,35 @@ class Pipeline:
 
     def ingest(self, rows):
         rows = list(rows)
-        for raw in rows:
-            try:
-                ingest.normalize_record(raw, self._meter)
-            except ingest.Rejected:
-                pass
         batch = ingest.ingest_batch(rows, self._meter)
-        for raw in rows:
-            self._index.add(raw, self._meter)
-        ingest.bump(self._meter, "rows_seen", len(rows))
-        ingest.bump(self._meter, "accepted", len(batch["accepted"]))
-        return {"accepted": len(batch["accepted"]), "rejected": len(batch["rejected"])}
+        accepted = batch["accepted"]
+        for record in accepted:
+            self._index.add(record, self._meter)
+        if accepted:
+            self._cache.clear()
+        bump(self._meter, "rows_seen", len(rows))
+        bump(self._meter, "accepted", len(accepted))
+        bump(self._meter, "rejected", len(batch["rejected"]))
+        return {"accepted": len(accepted), "rejected": len(batch["rejected"])}
 
     def query(self, rows):
         rows = list(rows)
         self._hits = query_module.decide(self._index, self._cache, rows, self._meter)
-        ingest.bump(self._meter, "queries_seen", len(rows))
-        ingest.bump(self._meter, "queries_answered", len(rows))
+        bump(self._meter, "queries_seen", len(rows))
         return self._hits
 
     def metrics(self):
         return dict(self._meter)
 
     def snapshot(self):
-        payload = {"records": self._index.records,
-                   "cache": self._cache.entries()}
-        return HEADER + json.dumps(payload, ensure_ascii=False,
-                                   separators=(",", ":")).encode("utf-8")
+        return self._index.dump()
 
     def report(self, truth=None):
-        return report_module.build(self._hits, truth, self._meter)
+        metrics = dict(self._meter)
+        metrics["entries"] = self._index.entries()
+        summary = report_module.build(self._hits, truth, metrics)
+        summary["bytes"] = len(self.snapshot())
+        return summary
 
 
 def run(rows, queries, truth=None):
@@ -90,5 +92,5 @@ def run(rows, queries, truth=None):
     pipe = Pipeline()
     pipe.ingest(rows)
     hits = pipe.query(queries)
-    summary = report_module.build(hits, truth, pipe.metrics())
+    summary = pipe.report(truth)
     return {"decisions": hits, "report": summary, "snapshot": pipe.snapshot()}
